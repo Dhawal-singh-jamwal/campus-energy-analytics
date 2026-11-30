@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<title>Campus Energy</title>
+<link rel="stylesheet" href="/portal.css">
+<script defer src="/portal.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-inner">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">↯</span> Campus Energy</div>
+    <div class="actions top-controls">
+      <button id="theme-toggle" type="button" class="secondary">Bright theme</button>
+      <div id="account" class="account" hidden><span id="account-name"></span><button id="sign-out" type="button" class="secondary">Sign out</button></div>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section id="entry" class="entry">
+    <h1>Campus energy portal</h1>
+    <p>Submit meter readings and monitor energy use across campus.</p>
+    <div id="auth-forms" class="panel auth-panel" hidden>
+      <div class="actions auth-actions">
+        <button id="show-sign-in" type="button" class="secondary">Sign in</button>
+        <button id="show-registration" type="button" class="secondary">Create account</button>
+      </div>
+      <form id="sign-in-form">
+        <label>Username<input id="sign-in-username" type="text" required maxlength="32" autocomplete="username"></label>
+        <label>Password<input id="sign-in-password" type="password" required maxlength="256" autocomplete="current-password"></label>
+        <button type="submit">Sign in</button>
+      </form>
+      <form id="registration-form" hidden>
+        <label>Username<input id="register-username" type="text" required maxlength="32" autocomplete="username"></label>
+        <label>Password<input id="register-password" type="password" required minlength="8" maxlength="256" autocomplete="new-password" aria-describedby="register-password-hint"></label>
+        <p id="register-password-hint" class="small">Use 8 or more characters with uppercase and lowercase letters, a number, and a symbol.</p>
+        <label>Role<select id="register-role" required><option value="" selected disabled>Choose a role</option><option value="technician">Technician</option><option value="supervisor">Supervisor</option></select></label>
+        <button type="submit">Create account</button>
+      </form>
+      <form id="password-form" hidden>
+        <label>Choose a permanent password<input id="new-password" type="password" required minlength="8" maxlength="256" autocomplete="new-password"></label>
+        <button type="submit">Set password and sign in</button>
+      </form>
+    </div>
+    <div id="local-sign-in" class="actions" hidden>
+      <button type="button" data-role="technician">Try technician</button>
+      <button type="button" class="secondary" data-role="supervisor">Try supervisor</button>
+    </div>
+    <p id="sign-in-status" role="status">Loading sign-in…</p>
+  </section>
+  <div id="workspace" hidden>
+    <div class="page-heading">
+      <div><p class="eyebrow" id="role-name"></p><h1 id="workspace-title"></h1><p id="workspace-description"></p></div>
+    </div>
+    <div class="workspace-grid" id="workspace-grid">
+      <section id="submission" class="panel" hidden aria-labelledby="submit-title">
+        <h2 id="submit-title">New readings</h2>
+        <form id="submit-form">
+          <label for="building">Location</label>
+          <select id="building" name="building" required></select>
+          <label for="interval">Reading interval</label>
+          <select id="interval" name="interval"><option value="15">15 minutes</option><option value="60">1 hour</option></select>
+          <div class="field-heading"><label for="readings">Readings CSV</label><button id="sample" type="button" class="quiet">Fill &amp; submit sample</button></div>
+          <textarea id="readings" name="readings" rows="6" required spellcheck="false" aria-describedby="reading-hint" placeholder="timestamp,wh&#10;2026-01-01T10:00:00Z,4000"></textarea>
+          <p id="reading-hint" class="small">Enter an ISO timestamp and watt-hours for each reading on one UTC date. Use hourly timestamps or 15-minute increments.</p>
+          <label for="csv-file" class="small">Or upload a CSV file</label>
+          <input id="csv-file" type="file" accept=".csv,text/csv">
+          <p id="submit-error" class="error" role="alert" hidden></p>
+          <button id="submit-readings" type="submit">Submit readings</button>
+        </form>
+      </section>
+      <section id="history" class="panel" aria-labelledby="history-title">
+        <div class="section-heading"><h2 id="history-title">Submissions</h2><button id="refresh" type="button" class="secondary">Refresh</button></div>
+        <form id="site-filter" class="site-filter" hidden>
+          <label for="filter-site">Location</label>
+          <select id="filter-site"><option value="">All locations</option></select>
+          <button type="submit" class="secondary">Apply</button>
+        </form>
+        <p id="history-status" class="small" role="status"></p>
+        <div class="table-scroll">
+          <table id="job-table" hidden>
+            <thead><tr><th scope="col">Location</th><th scope="col">Reading start (UTC)</th><th scope="col">Reading end (UTC)</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Details</span></th></tr></thead>
+            <tbody id="job-rows"></tbody>
+          </table>
+        </div>
+        <button id="more" type="button" class="secondary" hidden>Load more</button>
+      </section>
+    </div>
+    <section id="detail" class="panel detail" hidden aria-labelledby="detail-title">
+      <div class="section-heading"><h2 id="detail-title" tabindex="-1">Reading details</h2><button id="close-detail" type="button" class="secondary">Close</button></div>
+      <p id="detail-status" class="small" role="status"></p>
+      <div id="report" hidden>
+        <div class="section-heading"><h3>Hourly energy</h3><a id="download" download="energy-report.json">Download report</a></div>
+        <p id="summary"></p>
+        <div id="hours"></div>
+      </div>
+      <div id="raw" hidden>
+        <h3>Meter readings</h3>
+        <canvas id="reading-graph" role="img" aria-label="Energy readings by time"></canvas>
+        <details>
+          <summary>View exact readings</summary>
+          <div class="table-scroll reading-table">
+            <table><thead><tr><th scope="col">Interval start (UTC)</th><th scope="col">Energy</th></tr></thead><tbody id="reading-rows"></tbody></table>
+          </div>
+        </details>
+      </div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

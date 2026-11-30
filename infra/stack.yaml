@@ -1,0 +1,578 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Campus energy submissions and supervisor reporting with Cognito, S3, SQS, and EC2 workers.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets in the selected VPC with routes to an internet gateway.
+  ArtifactBucket:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
+  ArtifactKey:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9/_-]+[.]zip'
+  DemoToken:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[a-zA-Z0-9_-]{24,128}'
+    Description: Shared access token for the demo REST API.
+  DefaultWorkerAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CustomWorkerAmi:
+    Type: String
+    Default: ''
+    AllowedPattern: '(|ami-[a-f0-9]{8,17})'
+    Description: Optional x86_64 Amazon Linux 2023 AMI with worker dependencies installed.
+  WorkerInstanceType:
+    Type: String
+    Default: t3.micro
+  MaxWorkers:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 5
+  WorkerDelaySeconds:
+    Type: Number
+    Default: 8
+    MinValue: 0
+    MaxValue: 30
+    Description: Artificial delay so scaling and worker recovery are visible in a short demo.
+  BacklogTarget:
+    Type: Number
+    Default: 6
+    MinValue: 1
+
+Conditions:
+  UseCustomAmi: !Not [!Equals [!Ref CustomWorkerAmi, '']]
+  EnableScaling: !Not [!Equals [!Ref MaxWorkers, '1']]
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  Jobs:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Store jobs and atomic time-slot reservations; index older submissions by location and date.
+        must:
+          - Preserve the job_id primary key so existing submissions remain accessible.
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+        - AttributeName: building
+          AttributeType: S
+        - AttributeName: date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: LocationDate
+          KeySchema:
+            - AttributeName: building
+              KeyType: HASH
+            - AttributeName: date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [raw_key, slot_guard]
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 60
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 120
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 4
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Read job history and readings for authenticated portal requests.
+        must:
+          - The API enforces role and ownership before returning stored readings.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: api-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:GetItem, dynamodb:Scan]
+                Resource: !GetAtt Jobs.Arn
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub '${Jobs.Arn}/index/LocationDate'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${DataBucket.Arn}/raw/*'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${DataBucket.Arn}/raw/*'
+                  - !Sub '${DataBucket.Arn}/reports/*'
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminAddUserToGroup
+                Resource: !GetAtt PortalUsers.Arn
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PreSignupPermission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Serve the browser and enforce Cognito roles alongside the simulator API.
+    Properties:
+      Role: !GetAtt ApiRole.Arn
+      Runtime: python3.12
+      Handler: campus_energy.api.handler
+      Timeout: 15
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref DataBucket
+          JOB_TABLE: !Ref Jobs
+          QUEUE_URL: !Ref JobQueue
+          DEMO_TOKEN: !Ref DemoToken
+          COGNITO_CLIENT_ID: !Ref PortalClient
+          COGNITO_POOL_ID: !Ref PortalUsers
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 7
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      ProtocolType: HTTP
+  PreSignupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+  PreSignupFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Confirm username and password registrations and include the selected role in signed tokens.
+        must:
+          - Role claims come from the user's immutable registration role or their existing Cognito groups.
+    Properties:
+      Role: !GetAtt PreSignupRole.Arn
+      Runtime: python3.12
+      Handler: campus_energy.pre_signup.handler
+      Timeout: 5
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+  PreSignupPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PreSignupFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref 'AWS::AccountId'
+      SourceArn: !GetAtt PortalUsers.Arn
+  PortalUsers:
+    Type: AWS::Cognito::UserPool
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Manage portal credentials and issue claims for the two campus roles.
+        must:
+          - Public demo registration supports either technician or supervisor accounts.
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-portal'
+      UserPoolTier: LITE
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      UsernameConfiguration:
+        CaseSensitive: false
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignupFunction.Arn
+        PreTokenGenerationConfig:
+          LambdaArn: !GetAtt PreSignupFunction.Arn
+          LambdaVersion: V1_0
+      Schema:
+        - Name: invitation_role
+          AttributeDataType: String
+          Mutable: false
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '10'
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: admin_only
+            Priority: 1
+  SubmitterGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref PortalUsers
+      GroupName: submitters
+  SupervisorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref PortalUsers
+      GroupName: supervisors
+  LoginDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref PortalUsers
+      Domain: !Sub 'campus-energy-${AWS::AccountId}-${Api}'
+      ManagedLoginVersion: 1
+  PortalClient:
+    Type: AWS::Cognito::UserPoolClient
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Support Cognito authentication from the existing portal.
+        must:
+          - Users set their role at sign-up and cannot change that attribute after account creation.
+    Properties:
+      UserPoolId: !Ref PortalUsers
+      ClientName: campus-energy-browser
+      GenerateSecret: false
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH]
+      ReadAttributes: [name, 'custom:invitation_role']
+      WriteAttributes: ['custom:invitation_role']
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: [!Sub '${Api.ApiEndpoint}/']
+      LogoutURLs: [!Sub '${Api.ApiEndpoint}/']
+  PortalAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Validate the Cognito access token before Lambda receives portal requests.
+    Properties:
+      ApiId: !Ref Api
+      AuthorizerType: JWT
+      Name: CampusPortalJwt
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref PortalClient]
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${PortalUsers}'
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${ApiIntegration}'
+  PortalRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Protect data routes while leaving application assets and sign-in entry public.
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: 'ANY /portal/{proxy+}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref PortalAuthorizer
+      Target: !Sub 'integrations/${ApiIntegration}'
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [ApiRoute, PortalRoute]
+    Properties:
+      ApiId: !Ref Api
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 20
+        ThrottlingBurstLimit: 40
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt ApiFunction.Arn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*'
+
+  DeadLetterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: record-failed-jobs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt DeadLetterQueue.Arn
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt Jobs.Arn
+  DeadLetterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Role: !GetAtt DeadLetterRole.Arn
+      Runtime: python3.12
+      Handler: campus_energy.dead_letter.handler
+      Timeout: 10
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+      Environment:
+        Variables:
+          JOB_TABLE: !Ref Jobs
+  DeadLetterLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DeadLetterFunction}'
+      RetentionInDays: 7
+  DeadLetterMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    DependsOn: DeadLetterLogs
+    Properties:
+      EventSourceArn: !GetAtt DeadLetterQueue.Arn
+      FunctionName: !Ref DeadLetterFunction
+      BatchSize: 5
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: process-jobs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${DataBucket.Arn}/raw/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ArtifactKey}'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${DataBucket.Arn}/reports/*'
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage]
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt Jobs.Arn
+  WorkerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WorkerRole]
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Campus energy workers with no inbound traffic.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+  WorkerTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !If [UseCustomAmi, !Ref CustomWorkerAmi, !Ref DefaultWorkerAmi]
+        InstanceType: !Ref WorkerInstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt WorkerProfile.Arn
+        MetadataOptions:
+          HttpTokens: required
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+            Groups: [!Ref WorkerSecurityGroup]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            if ! /opt/campus-energy-venv/bin/python -c 'import boto3' 2>/dev/null; then
+              dnf -y install python3-pip
+              python3 -m venv /opt/campus-energy-venv
+              /opt/campus-energy-venv/bin/python -m pip install 'boto3>=1.34,<2'
+            fi
+            id campus-energy >/dev/null 2>&1 || useradd --system --no-create-home campus-energy
+            install -d /opt/campus-energy /etc/campus-energy
+            export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=10
+            aws s3 cp "s3://${ArtifactBucket}/${ArtifactKey}" /tmp/campus-energy.zip --region "${AWS::Region}"
+            python3 -m zipfile -e /tmp/campus-energy.zip /opt/campus-energy
+            rm /tmp/campus-energy.zip
+            cat > /etc/campus-energy/worker.env <<'ENV'
+            AWS_DEFAULT_REGION=${AWS::Region}
+            DATA_BUCKET=${DataBucket}
+            JOB_TABLE=${Jobs}
+            QUEUE_URL=${JobQueue}
+            WORKER_DELAY_SECONDS=${WorkerDelaySeconds}
+            ENV
+            cat > /etc/systemd/system/campus-energy.service <<'UNIT'
+            [Unit]
+            Description=Campus Energy SQS worker
+            After=network-online.target
+            Wants=network-online.target
+            [Service]
+            User=campus-energy
+            WorkingDirectory=/opt/campus-energy
+            EnvironmentFile=/etc/campus-energy/worker.env
+            ExecStart=/opt/campus-energy-venv/bin/python -m campus_energy.worker
+            Restart=always
+            RestartSec=3
+            NoNewPrivileges=true
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now campus-energy.service
+  Workers:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MaxBatchSize: 1
+        MinInstancesInService: 0
+    Properties:
+      MinSize: '1'
+      MaxSize: !Ref MaxWorkers
+      VPCZoneIdentifier: !Ref PublicSubnetIds
+      DefaultInstanceWarmup: 120
+      MetricsCollection:
+        - Granularity: 1Minute
+          Metrics: [GroupInServiceInstances]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerTemplate
+        Version: !GetAtt WorkerTemplate.LatestVersionNumber
+  WorkerScaling:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Condition: EnableScaling
+    Properties:
+      AutoScalingGroupName: !Ref Workers
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        TargetValue: !Ref BacklogTarget
+        CustomizedMetricSpecification:
+          Metrics:
+            - Id: queued
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: AWS/SQS
+                  MetricName: ApproximateNumberOfMessagesVisible
+                  Dimensions:
+                    - Name: QueueName
+                      Value: !GetAtt JobQueue.QueueName
+                Stat: Average
+            - Id: workers
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: AWS/AutoScaling
+                  MetricName: GroupInServiceInstances
+                  Dimensions:
+                    - Name: AutoScalingGroupName
+                      Value: !Ref Workers
+                Stat: Average
+            - Id: backlog
+              ReturnData: true
+              Expression: queued / workers
+
+Outputs:
+  DashboardUrl:
+    Value: !GetAtt Api.ApiEndpoint
+  CognitoUserPool:
+    Value: !Ref PortalUsers
+  DataBucket:
+    Value: !Ref DataBucket
+  WorkerGroup:
+    Value: !Ref Workers
+  JobQueueName:
+    Value: !GetAtt JobQueue.QueueName
+  DeadLetterLogs:
+    Value: !Ref DeadLetterLogs
